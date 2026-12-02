@@ -1,0 +1,9 @@
+// Copy to `.devcontainer/devcontainer.json` in a project.
+// Mounts, RUSTC_WRAPPER and the extensions come from the image.
+{
+  "image": "ghcr.io/scalpel4k/rust-kache-devcontainer:latest"
+  // Optional:
+  // "containerEnv": {
+  //   "KACHE_MAX_SIZE": "20GiB"  // local cache limit, default 10GiB
+  // }
+}

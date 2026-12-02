@@ -1,0 +1,176 @@
+# Publishes the images. Runs only for commits that came in through a merged
+# pull request whose `merge-gate` passed, and only if main was synced into the
+# branch. A direct push to main is skipped; the next pull request tests it.
+# The weekly run rebuilds `latest` on fresh base images, with a vulnerability scan.
+name: main
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: main
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: Merge gate passed
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      publish: ${{ steps.check.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          if [ "$EVENT" != push ]; then
+            echo "publish=true" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          pr=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" \
+                 --jq '[.[] | select(.merged_at != null and .base.ref == "main")][0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "::warning::Direct push to main. Nothing is published; the next pull request tests it."
+            echo "publish=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          head=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$pr" --jq .head.sha)
+          ok=$(gh api "repos/$GITHUB_REPOSITORY/commits/$head/check-runs?check_name=merge-gate" \
+                 --jq '[.check_runs[] | select(.conclusion == "success")] | length')
+          if [ "$ok" -lt 1 ]; then
+            echo "::error::Pull request #$pr has no passing merge-gate on $head."; exit 1
+          fi
+          git fetch origin "refs/pull/$pr/head" || true
+          before=$(git rev-parse "$GITHUB_SHA^")
+          if ! git merge-base --is-ancestor "$before" "$head"; then
+            echo "::error::Pull request #$pr was not synced with main when it was merged."; exit 1
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
+  version:
+    name: Next version
+    needs: gate
+    if: needs.gate.outputs.publish == 'true' && github.event_name == 'push'
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.next.outputs.new_tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: next
+        uses: mathieudutour/github-tag-action@v7
+        with:
+          github_token: ${{ secrets.GITHUB_TOKEN }}
+          default_bump: patch
+          dry_run: true
+
+  publish:
+    name: Publish ${{ matrix.image.target }}
+    needs: [gate, version]
+    if: always() && needs.gate.outputs.publish == 'true' && needs.version.result != 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - { target: devel, name: rust-kache-devcontainer }
+          - { target: ci, name: rust-ci }
+          - { target: runtime, name: rust-runtime }
+    env:
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ matrix.image.name }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.IMAGE }}
+          tags: |
+            type=raw,value=latest
+            type=semver,pattern={{version}},value=${{ needs.version.outputs.tag }},enable=${{ needs.version.outputs.tag != '' }}
+            type=semver,pattern={{major}}.{{minor}},value=${{ needs.version.outputs.tag }},enable=${{ needs.version.outputs.tag != '' }}
+            type=semver,pattern={{major}},value=${{ needs.version.outputs.tag }},enable=${{ needs.version.outputs.tag != '' }}
+      - name: Build for scan
+        if: github.event_name == 'schedule'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: ${{ matrix.image.target }}
+          platforms: linux/amd64
+          load: true
+          tags: scan:${{ matrix.image.target }}
+          cache-from: type=gha,scope=${{ matrix.image.target }}
+      - name: Scan
+        if: github.event_name == 'schedule'
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: scan:${{ matrix.image.target }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+      - name: Publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: ${{ matrix.image.target }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          sbom: true
+          provenance: mode=max
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.target }}
+
+  release:
+    name: Tag and release
+    needs: [version, publish]
+    if: needs.version.outputs.tag != '' && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.version.outputs.tag }}
+        run: gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --generate-notes
+
+  prune:
+    name: Prune old image versions
+    needs: publish
+    if: always() && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: snok/container-retention-policy@v3.1.0
+        with:
+          account: ${{ github.event.repository.owner.type == 'User' && 'user' || github.repository_owner }}
+          token: ${{ secrets.PACKAGES_TOKEN }}
+          image-names: "rust-kache-devcontainer rust-ci rust-runtime"
+          tag-selection: both
+          keep-n-most-recent: 5
+          cut-off: 1d

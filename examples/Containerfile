@@ -1,0 +1,14 @@
+# Release image for a project: build a static binary, run FROM scratch.
+# This directory is a complete example project. Replace REGISTRY and my-service.
+ARG REGISTRY=ghcr.io/OWNER
+
+FROM ${REGISTRY}/rust-kache-devcontainer:latest AS build
+WORKDIR /workspace
+COPY --chown=devel:devel . .
+RUN --mount=type=cache,target=/home/devel/.cargo/registry,uid=1000 \
+    cargo build --release --locked \
+ && cp "target/$(uname -m)-unknown-linux-musl/release/my-service" /workspace/my-service
+
+FROM ${REGISTRY}/rust-runtime:latest
+COPY --from=build /workspace/my-service /usr/local/bin/my-service
+ENTRYPOINT ["/usr/local/bin/my-service"]

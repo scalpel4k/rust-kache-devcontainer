@@ -1,0 +1,121 @@
+# Everything a change needs before it may enter main. Nothing is published.
+# Require the job `merge-gate` in the branch protection of main.
+name: merge
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  title:
+    name: Conventional title
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v6
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  synced:
+    name: Synced with main
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+      - name: main must be an ancestor of the branch
+        run: |
+          git fetch origin main
+          git merge-base --is-ancestor origin/main HEAD \
+            || { echo "::error::Branch is behind main. Merge or rebase main into it."; exit 1; }
+
+  build:
+    name: Build and scan ${{ matrix.image.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        image:
+          - { target: devel, name: rust-kache-devcontainer }
+          - { target: ci, name: rust-ci }
+          - { target: runtime, name: rust-runtime }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: ${{ matrix.image.target }}
+          platforms: linux/amd64
+          load: true
+          tags: scan:${{ matrix.image.target }}
+          cache-from: type=gha,scope=${{ matrix.image.target }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image.target }}
+      - uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: scan:${{ matrix.image.target }}
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+  example:
+    name: Example builds and runs
+    needs: build
+    runs-on: ubuntu-latest
+    services:
+      registry:
+        image: registry:3
+        ports: ["5000:5000"]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+        with:
+          driver-opts: network=host
+      - name: devel into the local registry
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: devel
+          push: true
+          tags: localhost:5000/rust-kache-devcontainer:latest
+          cache-from: type=gha,scope=devel
+      - name: runtime into the local registry
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: Containerfile
+          target: runtime
+          push: true
+          tags: localhost:5000/rust-runtime:latest
+          cache-from: type=gha,scope=runtime
+      - name: Build the example
+        uses: docker/build-push-action@v7
+        with:
+          context: examples
+          file: examples/Containerfile
+          build-args: REGISTRY=localhost:5000
+          load: true
+          tags: example:ci
+      - name: The static binary runs in runtime
+        run: test "$(docker run --rm example:ci)" = "my-service 5"
+
+  merge-gate:
+    name: merge-gate
+    if: always()
+    needs: [title, synced, build, example]
+    runs-on: ubuntu-latest
+    steps:
+      - name: All merge checks passed
+        run: test "${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped') }}" = "false"

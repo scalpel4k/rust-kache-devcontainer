@@ -1,0 +1,3 @@
+[target.'cfg(all(unix, not(target_vendor = "apple")))']
+linker = "/usr/bin/clang"
+rustflags = ["-C", "link-arg=-fuse-ld=mold"]
